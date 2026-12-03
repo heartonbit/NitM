@@ -25,7 +25,7 @@
 
 ## 비밀과 개인정보
 
-- `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `RESEND_API_KEY`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`은 `wrangler secret put`으로 등록한다. LLM endpoint/model도 Worker secrets에서만 읽으며 D1, 설정 API 응답, 브라우저 자산에 저장하거나 반환하지 않는다.
+- `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `RESEND_API_KEY`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`과 선택적 `LLM_FINAL_MODEL`은 `wrangler secret put`으로 등록한다. LLM endpoint/model 설정은 Worker secrets에서만 읽으며 설정 API 응답이나 브라우저 자산에 반환하지 않는다. 요청 모델명은 발송 기록과 이메일에 기록된다.
 - 발신자와 최초 관리자 주소는 비밀이 아닌 배포 설정이다.
 - 이메일 주소는 사용자·전송 기록에 저장된다. 전달 스냅샷은 수신자에게 표시되지 않고 관리자만 읽는다.
 - 로그에는 원시 예외 본문이나 API 키를 남기지 않는다. 실패 코드를 축약해 runs/deliveries에 기록한다.

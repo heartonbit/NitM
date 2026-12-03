@@ -7,6 +7,7 @@ const API_ERRORS = {
   llm_connection_error: "LLM endpoint에 연결하지 못했습니다. LLM_BASE_URL secret의 주소와 provider 상태를 확인해 주세요.",
   llm_timeout: "LLM 요청 시간이 초과됐습니다. 잠시 후 다시 시도하거나 뉴스 입력량을 확인해 주세요.",
   llm_output_truncated: "LLM 응답이 최대 출력 토큰 한도에 도달해 잘렸습니다. 모델이 반복 생성 또는 과도한 추론(reasoning)에 빠졌을 수 있으니 다른 모델을 사용하거나 추론 설정을 확인해 주세요.",
+  llm_context_limit: "분할 후에도 LLM 입력이 모델의 컨텍스트 한도를 초과했습니다. 배치 입력 크기를 줄이거나 더 큰 컨텍스트를 지원하는 모델을 사용해 주세요.",
   llm_invalid_response: "LLM 응답이 JSON 형식이 아닙니다. Base URL과 provider 호환성을 확인해 주세요.",
   llm_auth_error: "LLM provider가 인증을 거부했습니다. LLM_API_KEY secret이 올바른지 확인해 주세요.",
   llm_endpoint_not_found: "LLM endpoint를 찾을 수 없습니다. LLM_BASE_URL secret의 API 경로를 확인해 주세요.",
@@ -24,10 +25,10 @@ const LLM_TUNING_LABELS = {
   llm_timeout_seconds: ["요청 타임아웃 (초)", "호출 1회당 대기 한도"],
   llm_max_tokens_classify: ["최대 토큰 · 한국 기사 분류", "추론 토큰 포함"],
   llm_max_tokens_summarize: ["최대 토큰 · 배치 요약", "추론 토큰 포함"],
-  llm_max_tokens_compress: ["최대 토큰 · 요약 압축", "추론 토큰 포함"],
+  llm_max_tokens_compress: ["최대 토큰 · 요약 압축 (미사용)", "기존 설정 호환용"],
   llm_max_tokens_final: ["최대 토큰 · 최종 브리핑", "추론 토큰 포함"],
   llm_batch_chars: ["배치 입력 크기 (문자)", "호출 1회에 넣는 기사 JSON 길이"],
-  llm_max_split_depth: ["잘림 시 분할 재시도 깊이", "0: 재시도 안 함 · 3: 최대 8분할"],
+  llm_max_split_depth: ["한도 초과 시 분할 재시도 깊이", "0: 재시도 안 함 · 3: 최대 8분할"],
 };
 
 function llmTuningFields(settings) {
@@ -166,7 +167,7 @@ async function renderAdmin() {
   const llmSecretStatus = document.createElement("p");
   llmSecretStatus.className = "wide muted";
   const secretStatus = settings.llmSecrets;
-  llmSecretStatus.textContent = `LLM Cloudflare secrets · API key: ${secretStatus.apiKey ? "등록됨" : "미등록"} · Base URL: ${secretStatus.baseUrl ? (secretStatus.baseUrlValid ? "등록·형식 정상" : "등록·형식 오류") : "미등록"} · Model: ${secretStatus.model ? "등록됨" : "미등록"} · 출력 언어: 한국어`;
+  llmSecretStatus.textContent = `LLM Cloudflare secrets · API key: ${secretStatus.apiKey ? "등록됨" : "미등록"} · Base URL: ${secretStatus.baseUrl ? (secretStatus.baseUrlValid ? "등록·형식 정상" : "등록·형식 오류") : "미등록"} · Model: ${secretStatus.model ? "등록됨" : "미등록"} · 최종 모델: ${secretStatus.finalModel ? "별도 모델 등록됨" : "기본 모델 사용"} · 출력 언어: 한국어`;
   settingsForm.querySelector(".actions")?.before(llmSecretStatus);
   const tuningHeading = document.createElement("h3");
   tuningHeading.className = "wide";

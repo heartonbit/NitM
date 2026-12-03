@@ -22,7 +22,7 @@
   },
   "vars": {
     "BOOTSTRAP_ADMIN_EMAIL": "minkyu.shim@gmail.com",
-    "MAIL_FROM": "NitM <onboarding@resend.dev>"
+    "MAIL_FROM": "NitM <news@264753.xyz>"
   },
     "observability": {
     "logs": {

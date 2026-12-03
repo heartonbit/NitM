@@ -9,7 +9,7 @@
 - D1 `deliveries`: 사용자별 상태, 오류 코드, 수신자 스냅샷, 메일 본문
 - 관리자 화면: 최근 실행·생성 브리핑·수신자 포함 전송 이력
 
-뉴스 이메일 footer의 **요청 모델**은 `LLM_MODEL` secret 값이며, **응답 모델**은 LLM API 응답의 `model` 필드에서 수집한 값이다. 응답에 `model` 필드가 없으면 미기록으로 표시한다. migration 0005 이전 lesson은 응답 모델을 저장하지 않았으므로 이전 캐시를 재사용해 보낸 메일에는 기록 없음으로 나올 수 있다.
+분류와 부분 요약은 `LLM_MODEL`을 사용하고, 최종 브리핑은 선택적 `LLM_FINAL_MODEL`을 사용한다. 최종 모델이 없거나 비어 있으면 `LLM_MODEL`로 대체한다. 두 모델은 같은 endpoint와 API key를 사용한다. 뉴스 이메일 footer의 **요청 모델**은 실행에 사용한 모델 목록이며, **응답 모델**은 LLM API 응답의 `model` 필드에서 수집한 값이다. 응답에 `model` 필드가 없으면 미기록으로 표시한다. migration 0005 이전 lesson은 응답 모델을 저장하지 않았으므로 이전 캐시를 재사용해 보낸 메일에는 기록 없음으로 나올 수 있다. 저장된 당일 브리핑은 모델 설정을 바꿔도 자동으로 다시 생성되지 않는다.
 
 ## 뉴스 요약 기준
 
@@ -28,6 +28,7 @@
 | `llm_not_configured` | LLM key, Base URL 또는 model secret 누락 | `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` secret 등록 상태 |
 | `lesson_generation_error` | LLM 오류 또는 비정상 응답 | 공급자 상태·모델 접근·요청 제한 |
 | `llm_output_truncated` | LLM 응답이 `max_tokens` 한도에 도달(`finish_reason: length`) | 모델의 반복 생성·과도한 reasoning 여부, Worker 로그의 `stage`/`usage`, 필요 시 모델 교체 |
+| `llm_context_limit` | 분할 후에도 LLM 입력이 컨텍스트 한도를 초과 | 배치 입력 크기 또는 출력 토큰 설정을 줄이거나 컨텍스트가 더 큰 모델 사용 |
 | `email_error` | Resend 전송 실패 | 키, 발신 도메인, 수신 제한/계정 |
 | `digest_error` | 기타 파이프라인 오류 | Worker 상세 로그와 D1 실행 기록 |
 

@@ -386,6 +386,37 @@ export function itemChunks(items, maxChars = LLM_TUNING_FIELDS.llm_batch_chars.d
   return chunks;
 }
 
+export function splitLargeItems(items, field, maxChars) {
+  const result = [];
+  for (const item of items) {
+    if (JSON.stringify([item]).length <= maxChars) {
+      result.push(item);
+      continue;
+    }
+    const value = item[field];
+    if (typeof value !== "string" || !value) throw new Error("llm_context_limit");
+    let remaining = value;
+    const heading = field === "notes" ? /^(#{1,6}\s+\{[^\n]+\n)/.exec(value)?.[1] || "" : "";
+    let prefix = "";
+    while (remaining) {
+      let low = 0;
+      let high = remaining.length;
+      while (low < high) {
+        const middle = Math.ceil((low + high) / 2);
+        if (JSON.stringify([{ ...item, [field]: prefix + remaining.slice(0, middle) }]).length <= maxChars) low = middle;
+        else high = middle - 1;
+      }
+      if (!low) throw new Error("llm_context_limit");
+      if (low < remaining.length && /[\uD800-\uDBFF]/.test(remaining[low - 1]) && /[\uDC00-\uDFFF]/.test(remaining[low])) low -= 1;
+      if (!low) throw new Error("llm_context_limit");
+      result.push({ ...item, [field]: prefix + remaining.slice(0, low) });
+      remaining = remaining.slice(low);
+      prefix = heading;
+    }
+  }
+  return result;
+}
+
 function buildSourceStatsLine(items) {
   const counts = new Map();
   for (const item of items) {
@@ -463,25 +494,30 @@ export function parseKoreaRelatedIds(content, articles) {
   return [...new Set(accepted)];
 }
 
-async function generateSummary(env, date, items, tuning = llmTuning()) {
+export async function generateSummary(env, date, items, tuning = llmTuning()) {
   if (!llmSecretsConfigured(env)) throw new Error("llm_not_configured");
   const promptResponse = await env.ASSETS.fetch(new Request("https://nitm-assets/prompts/news_summary.md"));
   if (!promptResponse.ok) throw new Error("prompt_not_found");
   const promptTemplate = await promptResponse.text();
   const endpoint = llmEndpoint(env.LLM_BASE_URL);
   const responseModels = new Set();
+  const requestedModels = new Set();
   const requestModel = async (task, batch, { minLength = 20, maxTokens = tuning.maxTokens.summarize, stage = "unknown" } = {}) => {
+    const model = stage === "final" && typeof env.LLM_FINAL_MODEL === "string" && env.LLM_FINAL_MODEL.trim()
+      ? env.LLM_FINAL_MODEL.trim()
+      : env.LLM_MODEL;
+    requestedModels.add(configuredModelName(model));
     const prompt = promptTemplate
       .replace("{{date}}", date)
       .replace("{{task}}", task)
-      .replace("{{items}}", JSON.stringify(batch, null, 2));
+      .replace("{{items}}", JSON.stringify(batch));
     let response;
     try {
       response = await fetch(endpoint, {
         method: "POST",
         headers: { Authorization: `Bearer ${env.LLM_API_KEY}`, "Content-Type": "application/json" },
         body: JSON.stringify({
-          model: env.LLM_MODEL,
+          model,
           messages: [{ role: "user", content: prompt }],
           temperature: tuning.temperature,
           max_tokens: maxTokens,
@@ -496,8 +532,20 @@ async function generateSummary(env, date, items, tuning = llmTuning()) {
     }
     if (!response.ok) {
       console.error("LLM request failed", response.status);
+      let contextLimit = response.status === 413;
+      if (response.status === 400 || response.status === 422) {
+        try {
+          const errorPayload = await response.json();
+              const details = `${errorPayload.error?.code || ""} ${errorPayload.error?.message || ""}`;
+          contextLimit = /context[_\s-]*(?:length|window|limit)|(?:maximum|max|too many|exceed).{0,80}(?:tokens|context)|(?:tokens|context).{0,80}(?:maximum|limit|exceed|too (?:large|long|many))/i.test(details);
+        } catch {
+          contextLimit = false;
+        }
+      }
       const errorCode = response.status === 401 || response.status === 403
         ? "llm_auth_error"
+        : contextLimit
+          ? "llm_context_limit"
         : response.status === 404
           ? "llm_endpoint_not_found"
           : response.status === 429
@@ -531,7 +579,7 @@ async function generateSummary(env, date, items, tuning = llmTuning()) {
     if (finishReason === "length") {
       console.error("LLM output truncated", JSON.stringify({
         stage,
-        requestedModel: env.LLM_MODEL,
+        requestedModel: model,
         responseModel: payload.model ?? null,
         provider: payload.provider ?? null,
         maxTokens,
@@ -545,7 +593,7 @@ async function generateSummary(env, date, items, tuning = llmTuning()) {
     if (typeof content !== "string" || content.trim().length < minLength) {
       console.error("LLM empty or short content", JSON.stringify({
         stage,
-        requestedModel: env.LLM_MODEL,
+        requestedModel: model,
         responseModel: payload.model ?? null,
         provider: payload.provider ?? null,
         finishReason,
@@ -557,18 +605,30 @@ async function generateSummary(env, date, items, tuning = llmTuning()) {
     return { content: content.trim() };
   };
 
-  // 출력이 max_tokens에서 잘리면 배치를 반으로 나눠 재시도한다. 결과 노트는 입력 순서대로 이어 붙인다.
   const requestWithSplit = async (buildTask, batch, options, depth = 0) => {
     try {
-      return (await requestModel(buildTask(), batch, options)).content;
+      return [(await requestModel(buildTask(), batch, options)).content];
     } catch (error) {
-      const truncated = error instanceof Error && error.message === "llm_output_truncated";
-      if (!truncated || batch.length < 2 || depth >= tuning.maxSplitDepth) throw error;
-      console.warn("LLM output truncated; splitting batch", JSON.stringify({ stage: options.stage, size: batch.length, depth }));
+      const splittable = error instanceof Error && ["llm_output_truncated", "llm_context_limit"].includes(error.message);
+      if (!splittable || depth >= tuning.maxSplitDepth) throw error;
+      if (batch.length === 1) {
+        const field = ["articleContent", "notes", "summary"].find((key) => typeof batch[0][key] === "string" && batch[0][key]);
+        let parts;
+        try {
+          parts = splitLargeItems(batch, field, Math.floor(JSON.stringify(batch).length * 0.75));
+        } catch {
+          throw error;
+        }
+        if (parts.length < 2) throw error;
+        const results = [];
+        for (const part of parts) results.push(...await requestWithSplit(buildTask, [part], options, depth + 1));
+        return results;
+      }
+      console.warn("LLM limit reached; splitting batch", JSON.stringify({ stage: options.stage, size: batch.length, depth }));
       const middle = Math.ceil(batch.length / 2);
       const first = await requestWithSplit(buildTask, batch.slice(0, middle), options, depth + 1);
       const second = await requestWithSplit(buildTask, batch.slice(middle), options, depth + 1);
-      return `${first}\n\n${second}`;
+      return [...first, ...second];
     }
   };
 
@@ -576,16 +636,17 @@ async function generateSummary(env, date, items, tuning = llmTuning()) {
     id: index + 1,
     title: item.title,
     publishedAt: item.publishedAt,
-    summary: item.summary,
   }));
   const koreaRelatedIds = new Set();
   for (const batch of itemChunks(classifierInputs, tuning.batchChars)) {
-    const result = await requestModel(
-      "Classify conservatively. Mark a story as Korea-related only when its main event or subject is South Korea, North Korea, a Korean person, or a Korean government, company, institution, culture, or society. Exclude passing background mentions, comparisons, one-sentence references, and speculative market effects. For every selected story, provide a short exact evidence quote copied from its title; the quote itself must contain a clear Korea identifier such as Korea/Korean/Seoul/Samsung. Exclude a story if Korea is mentioned only in its summary and not in its title. Return only one JSON object with this schema: {\"koreaRelatedArticles\":[{\"id\":1,\"evidence\":\"South Korea\"}]}. Return an empty array when none qualify. Do not add any explanation outside the JSON.",
+    const results = await requestWithSplit(
+      () => "Classify conservatively. Mark a story as Korea-related only when its main event or subject is South Korea, North Korea, a Korean person, or a Korean government, company, institution, culture, or society. Exclude passing background mentions, comparisons, one-sentence references, and speculative market effects. For every selected story, provide a short exact evidence quote copied from its title; the quote itself must contain a clear Korea identifier such as Korea/Korean/Seoul/Samsung. Exclude a story if Korea is mentioned only in its summary and not in its title. Return only one JSON object with this schema: {\"koreaRelatedArticles\":[{\"id\":1,\"evidence\":\"South Korea\"}]}. Return an empty array when none qualify. Do not add any explanation outside the JSON.",
       batch,
       { minLength: 2, maxTokens: tuning.maxTokens.classify, stage: "classify" },
     );
-    for (const id of parseKoreaRelatedIds(result.content, batch)) koreaRelatedIds.add(id);
+    for (const result of results) {
+      for (const id of parseKoreaRelatedIds(result, batch)) koreaRelatedIds.add(id);
+    }
   }
 
   const koreaItems = items.filter((_item, index) => koreaRelatedIds.has(index + 1));
@@ -604,47 +665,62 @@ async function generateSummary(env, date, items, tuning = llmTuning()) {
     }
   }
 
-  const chunks = itemChunks(items.map((item) => {
+  const groups = [[], []];
+  for (const [index, item] of items.entries()) {
     const formatted = formatArticleForSummary(item);
-    return { ...formatted, title: `${formatted.title} [[published:${formatted.publicationLabel}]]` };
-  }), tuning.batchChars);
-  const partials = [];
-  for (const [index, chunk] of chunks.entries()) {
-    const notes = await requestWithSplit(
-      () => `Summarize every story in this batch in Korean in one or two sentences each. Each input title begins with its source in braces and ends with an exact [[published:...]] timestamp marker. Keep both exactly and use the full title line as the heading. Do not convert timezones. Do not combine or omit stories in this stage. Preserve the timestamp and confirmed key facts. Do not write an introduction or source list. Batch ${index + 1} of ${chunks.length}.`,
-      chunk,
-      { maxTokens: tuning.maxTokens.summarize, stage: "summarize" },
-    );
-    partials.push({ batch: index + 1, notes });
+    groups[koreaRelatedIds.has(index + 1) ? 0 : 1].push({
+      ...formatted,
+      title: `${formatted.title} [[published:${formatted.publicationLabel}]]`,
+    });
   }
-
-  let synthesisInputs = partials;
-  while (JSON.stringify(synthesisInputs).length > tuning.batchChars) {
-    const reduced = [];
-    for (const [index, chunk] of itemChunks(synthesisInputs, tuning.batchChars).entries()) {
+  const sections = [];
+  for (const [groupIndex, group] of groups.entries()) {
+    if (!group.length) continue;
+    group.sort((first, second) => {
+      const domain = (item) => {
+        try { return new URL(item.url).hostname.toLowerCase(); } catch { return ""; }
+      };
+      return domain(first).localeCompare(domain(second));
+    });
+    const expanded = group.flatMap((item) => {
+      if (item.articleContent && item.summary && JSON.stringify([{ ...item, articleContent: "" }]).length >= tuning.batchChars) {
+        const { articleContent, summary, ...metadata } = item;
+        return [
+          ...splitLargeItems([{ ...metadata, summary }], "summary", tuning.batchChars),
+          ...splitLargeItems([{ ...metadata, articleContent }], "articleContent", tuning.batchChars),
+        ];
+      }
+      return splitLargeItems([item], item.articleContent ? "articleContent" : "summary", tuning.batchChars);
+    });
+    const chunks = itemChunks(expanded, tuning.batchChars);
+    const partials = [];
+    for (const [index, chunk] of chunks.entries()) {
       const notes = await requestWithSplit(
-        () => "Compress the supplied Korean story notes while preserving every story, its exact {source} title prefix, and every [[published:...]] timestamp marker unchanged. Do not convert timezones or add new facts. Do not write a source list.",
+        () => `Summarize every story or story fragment in this batch in Korean in one or two sentences each. Each input title begins with its source in braces and ends with an exact [[published:...]] timestamp marker. Keep both exactly and use the full title line as the heading. Do not convert timezones. Do not combine or omit stories in this stage. Preserve the timestamp and confirmed key facts. Do not write an introduction or source list. Batch ${index + 1} of ${chunks.length}.`,
         chunk,
-        { maxTokens: tuning.maxTokens.compress, stage: "compress" },
+        { maxTokens: tuning.maxTokens.summarize, stage: "summarize" },
       );
-      reduced.push({ batch: index + 1, notes });
+      partials.push(...notes.flatMap((note) => note.split(/(?=^#{2,6}\s+\{)/m).filter(Boolean).map((part) => ({ notes: part }))));
     }
-    synthesisInputs = reduced;
+    const finalChunks = itemChunks(splitLargeItems(partials, "notes", tuning.batchChars), tuning.batchChars);
+    const outputs = [];
+    for (const chunk of finalChunks) {
+      outputs.push(...await requestWithSplit(
+        () => "Write Korean news briefing sections covering every supplied story note. Merge notes about the same story or event into one concise summary when possible. For each topic group, format its heading strictly as `### {source names} Korean topic headline [[published:timestamp]]` with nothing before `{`. Combine source names in braces separated by commas. When merging multiple stories, keep ONLY the single earliest (oldest) `[[published:...]]` timestamp marker and discard the rest. Do not convert timestamps to another timezone. Preserve each story's distinct confirmed facts. Use section headings if needed, but do not write an H1 title, a Korea section heading, an introduction, or a sources section.",
+        chunk,
+        { maxTokens: tuning.maxTokens.final, stage: "final" },
+      ));
+    }
+    sections.push(`${groupIndex === 0 ? "## 한국 관련 뉴스\n\n" : ""}${outputs.join("\n\n")}`);
   }
-
-  const final = await requestModel(
-    "Write a complete Korean-language news briefing that covers every supplied story note. Merge stories covering the same topic/event into one concise summary. For each topic group, format its heading strictly as `{source names} Korean topic headline [[published:timestamp]]` with nothing before `{` (e.g., `### {FT} 엔비디아 사태 후폭풍 [[published:...]]`). Combine source names in braces separated by commas. When merging multiple stories, keep ONLY the single earliest (oldest) `[[published:...]]` timestamp marker and discard the rest. Do not convert timestamps to another timezone. If any stories are directly related to Korea, put them in the first section immediately after the main title, then organize other international news by topic. Do not create a Korea section if none qualify. Preserve each story's distinct confirmed facts. Use one concise H1 title and clear section headings. Do not create a sources section; the system will append the verified source links.",
-    synthesisInputs,
-    { maxTokens: tuning.maxTokens.final, stage: "final" },
-  );
-  const withStats = insertHeaderStats(final.content, items);
+  const withStats = insertHeaderStats(`# 뉴스 브리핑 · ${date}\n\n${sections.join("\n\n")}`, items);
   const markdown = appendSourcesSection(withStats, items);
   const title = /^#\s+(.+)$/m.exec(markdown)?.[1]?.trim().slice(0, 180) || `뉴스 브리핑 · ${date}`;
   return {
     title,
     markdown,
     model: configuredModelName(env.LLM_MODEL),
-    requestedModel: configuredModelName(env.LLM_MODEL),
+    requestedModel: responseModelNames([...requestedModels]),
     responseModel: responseModelNames([...responseModels]),
   };
 }
@@ -735,7 +811,7 @@ export async function runDigest(env, { manual = false, now = new Date() } = {}) 
     await env.DB.prepare("UPDATE digest_locks SET status=?, finished_at=? WHERE date=?").bind(counts.failed ? "failed" : "sent", isoNow(), date).run();
     return { date, status, counts };
   } catch (error) {
-    const code = error instanceof Error && ["no_news", "llm_not_configured", "lesson_generation_error", "llm_output_truncated"].includes(error.message)
+    const code = error instanceof Error && ["no_news", "llm_not_configured", "lesson_generation_error", "llm_output_truncated", "llm_context_limit"].includes(error.message)
       ? error.message
       : "digest_error";
     console.error("Digest run failed", code);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendSourcesSection, configuredModelName, dateTimeInZone, extractArticleText, filterRecentArticles, formatArticleForSummary, formatPublishedAtOriginal, itemChunks, llmBaseUrlIsValid, llmSecretsConfigured, parseKoreaRelatedIds, readTextLimited, responseModelNames, validateExternalUrl } from "../src/digest.js";
+import { appendSourcesSection, configuredModelName, dateTimeInZone, extractArticleText, filterRecentArticles, formatArticleForSummary, formatPublishedAtOriginal, generateSummary, itemChunks, llmBaseUrlIsValid, llmSecretsConfigured, llmTuning, parseKoreaRelatedIds, readTextLimited, responseModelNames, splitLargeItems, validateExternalUrl } from "../src/digest.js";
 import { emailFooterHtml, emailFooterText, markdownToEmailHtml, sendEmail } from "../src/mailer.js";
 
 test("scheduled date and time use the configured timezone", () => {
@@ -117,6 +117,114 @@ test("large article inputs are chunked without dropping any item", () => {
   assert.ok(chunks.length > 1);
   assert.deepEqual(chunks.flat().map((item) => item.title), items.map((item) => item.title));
   assert.ok(chunks.every((chunk) => JSON.stringify(chunk).length <= 5_000));
+});
+
+test("oversized text is split without losing escaped or supplementary characters", () => {
+  const article = { title: "Story", articleContent: 'News "quoted" 📰 '.repeat(100) };
+  const parts = splitLargeItems([article], "articleContent", 200);
+  assert.ok(parts.length > 1);
+  assert.equal(parts.map((part) => part.articleContent).join(""), article.articleContent);
+  assert.ok(parts.every((part) => JSON.stringify([part]).length <= 200));
+  assert.throws(() => splitLargeItems([{ title: "x".repeat(200), articleContent: "body" }], "articleContent", 100), /llm_context_limit/);
+});
+
+test("briefing splits model limits and assembles bounded Korea and international batches", async (testContext) => {
+  const requests = [];
+  const environment = {
+    LLM_API_KEY: "key",
+    LLM_BASE_URL: "https://llm.example/v1",
+    LLM_MODEL: "model",
+    LLM_FINAL_MODEL: "  final-model  ",
+    ASSETS: { fetch: async () => new Response("{{task}}\nINPUT:{{items}}") },
+  };
+  const items = Array.from({ length: 6 }, (_, index) => ({
+    title: index === 0 ? "South Korea policy" : `International story ${index}`,
+    url: `https://${index % 2 ? "a" : "b"}.example/story${index}`,
+    publishedAt: "2026-11-14T01:05:00Z",
+    summary: "Details ".repeat(index === 0 ? 110 : 12),
+    sources: ["Source"],
+  }));
+  testContext.mock.method(globalThis, "fetch", async (url, options) => {
+    if (!String(url).startsWith("https://llm.example/")) return new Response(`<article>${"Korean article details ".repeat(160)}</article>`, { headers: { "content-type": "text/html" } });
+    const request = JSON.parse(options.body);
+    const prompt = request.messages[0].content;
+    const [task, input] = prompt.split("\nINPUT:");
+    const batch = JSON.parse(input);
+    const stage = task.startsWith("Classify") ? "classify" : task.startsWith("Summarize") ? "summarize" : "final";
+    requests.push({ stage, batch, model: request.model });
+    if (stage === "classify" && batch.length > 1) {
+      return Response.json({ error: { code: "context_length_exceeded", message: "maximum context length exceeded" } }, { status: 400 });
+    }
+    if (stage === "final" && batch.length > 1) {
+      return Response.json({ choices: [{ finish_reason: "length", message: { content: "partial" } }] });
+    }
+    const content = stage === "classify"
+      ? JSON.stringify({ koreaRelatedArticles: batch.filter((item) => item.title.includes("South Korea")).map((item) => ({ id: item.id, evidence: "South Korea" })) })
+      : stage === "summarize"
+        ? batch.map((item) => `### ${item.title}\n${"details ".repeat(item.articleContent ? 120 : 8)}`).join("\n\n")
+        : `### {Source} briefing [[published:2026-11-14T01:05:00Z]]\n${batch[0].notes}`;
+    return Response.json({ model: "response-model", choices: [{ finish_reason: "stop", message: { content } }] });
+  });
+  const tuning = { ...llmTuning(), batchChars: 800, maxSplitDepth: 5 };
+  const result = await generateSummary(environment, "2026-11-14", items, tuning);
+
+  assert.ok(requests.some(({ stage, batch }) => stage === "classify" && batch.length > 1));
+  assert.ok(requests.filter(({ stage }) => stage === "final").length > 2);
+  assert.ok(requests.every(({ stage, model }) => model === (stage === "final" ? "final-model" : "model")));
+  assert.ok(requests.some(({ stage, batch }) => stage === "final" && batch.length > 1));
+  assert.ok(requests.every(({ batch }) => JSON.stringify(batch).length <= tuning.batchChars));
+  assert.ok(requests.filter(({ stage }) => stage === "summarize").length > 2);
+  const articleParts = requests.filter(({ stage }) => stage === "summarize").flatMap(({ batch }) => batch).filter((item) => item.articleContent);
+  assert.ok(articleParts.length > 1);
+  assert.equal(articleParts.map((item) => item.articleContent).join(""), "Korean article details ".repeat(160).trim());
+  const summaryParts = requests.filter(({ stage }) => stage === "summarize").flatMap(({ batch }) => batch).filter((item) => item.title.includes("South Korea") && item.summary);
+  assert.equal(summaryParts.map((item) => item.summary).join(""), items[0].summary);
+  assert.ok(result.markdown.indexOf("## 한국 관련 뉴스") < result.markdown.indexOf("International story"));
+  for (const item of items) assert.ok(result.markdown.includes(item.url));
+  assert.equal(result.responseModel, "response-model");
+  assert.equal(result.requestedModel, "model, final-model");
+});
+
+test("briefing omits the Korea section when no story qualifies", async (testContext) => {
+  const environment = {
+    LLM_API_KEY: "key",
+    LLM_BASE_URL: "https://llm.example/v1",
+    LLM_MODEL: "model",
+    ASSETS: { fetch: async () => new Response("{{task}}\nINPUT:{{items}}") },
+  };
+  const models = [];
+  testContext.mock.method(globalThis, "fetch", async (_url, options) => {
+    const request = JSON.parse(options.body);
+    models.push(request.model);
+    const prompt = request.messages[0].content;
+    const content = prompt.startsWith("Classify")
+      ? '{"koreaRelatedArticles":[]}'
+      : "### {Source} International story [[published:2026-11-14T01:05:00Z]]\nConfirmed details.";
+    return Response.json({ choices: [{ finish_reason: "stop", message: { content } }] });
+  });
+  const result = await generateSummary(environment, "2026-11-14", [{
+    title: "International story", url: "https://news.example/story", publishedAt: "2026-11-14T01:05:00Z", summary: "Details", sources: ["Source"],
+  }]);
+  assert.doesNotMatch(result.markdown, /## 한국 관련 뉴스/);
+  assert.match(result.markdown, /International story/);
+  assert.ok(models.length > 1 && models.every((model) => model === "model"));
+  assert.equal(result.requestedModel, "model");
+});
+
+test("unrelated bad requests are not retried as context limits", async (testContext) => {
+  const environment = {
+    LLM_API_KEY: "key",
+    LLM_BASE_URL: "https://llm.example/v1",
+    LLM_MODEL: "model",
+    ASSETS: { fetch: async () => new Response("{{task}}\nINPUT:{{items}}") },
+  };
+  let calls = 0;
+  testContext.mock.method(globalThis, "fetch", async () => {
+    calls += 1;
+    return Response.json({ error: { message: "Unsupported model parameter" } }, { status: 400 });
+  });
+  await assert.rejects(generateSummary(environment, "2026-11-14", [{ title: "One" }, { title: "Two" }]), /lesson_generation_error/);
+  assert.equal(calls, 1);
 });
 
 test("source section is generated from exact collected article URLs and source names", () => {

@@ -35,6 +35,12 @@
    npx wrangler secret put LLM_MODEL
    ```
 
+   최종 브리핑에 더 좋은 모델을 사용하려면 같은 API endpoint와 API key로 접근 가능한 모델 식별자를 선택적으로 등록한다. 등록하지 않으면 모든 단계에서 `LLM_MODEL`을 사용한다.
+
+   ```sh
+   npx wrangler secret put LLM_FINAL_MODEL
+   ```
+
 5. `wrangler.jsonc`에서 `BOOTSTRAP_ADMIN_EMAIL`과 `MAIL_FROM`을 설정한다.
 
 6. 새 Worker 코드를 배포한다.
@@ -68,6 +74,8 @@ npx wrangler secret put LLM_MODEL --local
 npm run db:local:migrate
 npm run dev
 ```
+
+최종 모델을 로컬에서 별도로 시험하려면 `npx wrangler secret put LLM_FINAL_MODEL --local`을 실행한다.
 
 Google OAuth client의 authorized redirect URI에 `http://localhost:8787/auth/callback`을 추가한다. 로컬과 운영 모두 Google OAuth flow를 사용한다.
 
