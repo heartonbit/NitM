@@ -35,7 +35,7 @@
    npx wrangler secret put LLM_MODEL
    ```
 
-   최종 브리핑에 더 좋은 모델을 사용하려면 같은 API endpoint와 API key로 접근 가능한 모델 식별자를 선택적으로 등록한다. 등록하지 않으면 모든 단계에서 `LLM_MODEL`을 사용한다.
+   최종 기사 선별과 한국어 브리핑에 더 좋은 모델을 사용하려면 같은 API endpoint와 API key로 접근 가능한 모델 식별자를 선택적으로 등록한다. 등록하지 않으면 모든 단계에서 `LLM_MODEL`을 사용한다.
 
    ```sh
    npx wrangler secret put LLM_FINAL_MODEL

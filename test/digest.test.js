@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendSourcesSection, configuredModelName, dateTimeInZone, extractArticleText, filterRecentArticles, formatArticleForSummary, formatPublishedAtOriginal, generateSummary, itemChunks, llmBaseUrlIsValid, llmSecretsConfigured, llmTuning, parseKoreaRelatedIds, readTextLimited, responseModelNames, splitLargeItems, validateExternalUrl } from "../src/digest.js";
+import { appendSourcesSection, configuredModelName, dateTimeInZone, extractArticleText, filterRecentArticles, formatArticleForSummary, formatPublishedAtOriginal, generateSummary, isPromotionalArticle, itemChunks, llmBaseUrlIsValid, llmSecretsConfigured, llmTuning, parseKoreaRelatedIds, readTextLimited, responseModelNames, splitLargeItems, validateExternalUrl } from "../src/digest.js";
 import { emailFooterHtml, emailFooterText, markdownToEmailHtml, sendEmail } from "../src/mailer.js";
 
 test("scheduled date and time use the configured timezone", () => {
@@ -119,6 +119,15 @@ test("large article inputs are chunked without dropping any item", () => {
   assert.ok(chunks.every((chunk) => JSON.stringify(chunk).length <= 5_000));
 });
 
+test("promotional article titles are excluded regardless of case", () => {
+  for (const title of ["[Promoted Content] Headline", "PROMOTED CONTENT: Headline", "Partner Content: Headline", "Sponsored: Headline"]) {
+    assert.equal(isPromotionalArticle(title), true);
+  }
+  assert.equal(isPromotionalArticle("Company promoted new director"), false);
+  assert.equal(isPromotionalArticle("Headline", [{ "@_term": "Promoted Content" }]), true);
+  assert.equal(isPromotionalArticle("Headline", [{ "#text": "Sponsored" }]), true);
+});
+
 test("oversized text is split without losing escaped or supplementary characters", () => {
   const article = { title: "Story", articleContent: 'News "quoted" 📰 '.repeat(100) };
   const parts = splitLargeItems([article], "articleContent", 200);
@@ -150,7 +159,9 @@ test("briefing splits model limits and assembles bounded Korea and international
     const prompt = request.messages[0].content;
     const [task, input] = prompt.split("\nINPUT:");
     const batch = JSON.parse(input);
-    const stage = task.startsWith("Classify") ? "classify" : task.startsWith("Summarize") ? "summarize" : "final";
+    const stage = task.startsWith("Classify") ? "classify" : task.startsWith("Select articles") ? "select" : task.startsWith("Summarize") ? "summarize" : "final";
+    if (stage === "summarize") assert.match(task, /original language.*Do not translate/);
+    if (stage === "final") assert.match(task, /Translate.*natural, fluent Korean/);
     requests.push({ stage, batch, model: request.model });
     if (stage === "classify" && batch.length > 1) {
       return Response.json({ error: { code: "context_length_exceeded", message: "maximum context length exceeded" } }, { status: 400 });
@@ -160,6 +171,8 @@ test("briefing splits model limits and assembles bounded Korea and international
     }
     const content = stage === "classify"
       ? JSON.stringify({ koreaRelatedArticles: batch.filter((item) => item.title.includes("South Korea")).map((item) => ({ id: item.id, evidence: "South Korea" })) })
+      : stage === "select"
+        ? JSON.stringify({ selectedIds: batch.map((item) => item.id) })
       : stage === "summarize"
         ? batch.map((item) => `### ${item.title}\n${"details ".repeat(item.articleContent ? 120 : 8)}`).join("\n\n")
         : `### {Source} briefing [[published:2026-11-14T01:05:00Z]]\n${batch[0].notes}`;
@@ -170,7 +183,7 @@ test("briefing splits model limits and assembles bounded Korea and international
 
   assert.ok(requests.some(({ stage, batch }) => stage === "classify" && batch.length > 1));
   assert.ok(requests.filter(({ stage }) => stage === "final").length > 2);
-  assert.ok(requests.every(({ stage, model }) => model === (stage === "final" ? "final-model" : "model")));
+  assert.ok(requests.every(({ stage, model }) => model === (["select", "final"].includes(stage) ? "final-model" : "model")));
   assert.ok(requests.some(({ stage, batch }) => stage === "final" && batch.length > 1));
   assert.ok(requests.every(({ batch }) => JSON.stringify(batch).length <= tuning.batchChars));
   assert.ok(requests.filter(({ stage }) => stage === "summarize").length > 2);
@@ -199,6 +212,8 @@ test("briefing omits the Korea section when no story qualifies", async (testCont
     const prompt = request.messages[0].content;
     const content = prompt.startsWith("Classify")
       ? '{"koreaRelatedArticles":[]}'
+      : prompt.startsWith("Select articles")
+        ? '{"selectedIds":[1]}'
       : "### {Source} International story [[published:2026-11-14T01:05:00Z]]\nConfirmed details.";
     return Response.json({ choices: [{ finish_reason: "stop", message: { content } }] });
   });
@@ -209,6 +224,48 @@ test("briefing omits the Korea section when no story qualifies", async (testCont
   assert.match(result.markdown, /International story/);
   assert.ok(models.length > 1 && models.every((model) => model === "model"));
   assert.equal(result.requestedModel, "model");
+});
+
+test("custom selection prompt filters briefing inputs and verified sources", async (testContext) => {
+  const environment = {
+    LLM_API_KEY: "key", LLM_BASE_URL: "https://llm.example/v1", LLM_MODEL: "model", LLM_FINAL_MODEL: "strong-model",
+    ASSETS: { fetch: async () => new Response("{{task}}\nINPUT:{{items}}") },
+  };
+  const items = ["Keep", "Exclude"].map((title) => ({
+    title, url: `https://news.example/${title}`, publishedAt: "2026-11-14T01:05:00Z", summary: "Details", sources: ["Source"],
+  }));
+  const requests = [];
+  testContext.mock.method(globalThis, "fetch", async (_url, options) => {
+    const request = JSON.parse(options.body);
+    const [task, input] = request.messages[0].content.split("\nINPUT:");
+    const batch = JSON.parse(input);
+    requests.push({ task, batch, model: request.model });
+    const content = task.startsWith("Classify") ? '{"koreaRelatedArticles":[]}'
+      : task.startsWith("Select articles") ? '{"selectedIds":[1,999]}'
+        : "### {Source} Keep [[published:2026-11-14T01:05:00Z]]\nConfirmed details.";
+    return Response.json({ choices: [{ finish_reason: "stop", message: { content } }] });
+  });
+  const prompt = "Prioritize science, including $& and {{items}}.";
+  const result = await generateSummary(environment, "2026-11-14", items, llmTuning(), prompt);
+  const selection = requests.find(({ task }) => task.startsWith("Select articles"));
+  assert.ok(selection.task.includes(prompt));
+  assert.equal(selection.model, "strong-model");
+  assert.ok(requests.filter(({ task }) => task.startsWith("Summarize")).every(({ batch }) => batch.every((item) => item.title.includes("Keep"))));
+  assert.match(result.markdown, /https:\/\/news\.example\/Keep/);
+  assert.doesNotMatch(result.markdown, /https:\/\/news\.example\/Exclude/);
+});
+
+test("empty article selection stops instead of sending an empty briefing", async (testContext) => {
+  const environment = {
+    LLM_API_KEY: "key", LLM_BASE_URL: "https://llm.example/v1", LLM_MODEL: "model",
+    ASSETS: { fetch: async () => new Response("{{task}}\nINPUT:{{items}}") },
+  };
+  testContext.mock.method(globalThis, "fetch", async (_url, options) => {
+    const task = JSON.parse(options.body).messages[0].content;
+    const content = task.startsWith("Classify") ? '{"koreaRelatedArticles":[]}' : '{"selectedIds":[]}';
+    return Response.json({ choices: [{ finish_reason: "stop", message: { content } }] });
+  });
+  await assert.rejects(generateSummary(environment, "2026-11-14", [{ title: "Story", summary: "Details" }]), /no_selected_news/);
 });
 
 test("unrelated bad requests are not retried as context limits", async (testContext) => {

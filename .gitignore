@@ -5,3 +5,16 @@ node_modules/
 !.dev.vars.example
 dist/
 public/version.txt
+
+/.bash_profile
+/.bashrc
+/.gitconfig
+/.gitmodules
+/.idea
+/.mcp.json
+/.profile
+/.ripgreprc
+/.vscode
+/.zprofile
+/.zshrc
+/.claude

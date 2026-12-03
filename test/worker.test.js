@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import worker from "../src/index.js";
+import { DEFAULT_SELECTION_PROMPT } from "../src/selection-prompt.js";
 
 test("health endpoint returns JSON from the Worker", async () => {
   const response = await worker.fetch(new Request("https://nitm.example/api/health"));
@@ -69,4 +70,41 @@ test("logout clears the app session cookie", async () => {
   assert.deepEqual(await response.json(), { ok: true });
   assert.match(response.headers.get("set-cookie"), /nitm_session=/);
   assert.match(response.headers.get("set-cookie"), /Max-Age=0/);
+});
+
+test("administrators can persist and reset the article selection prompt", async () => {
+  const values = new Map();
+  let admin = true;
+  const env = {
+    DB: {
+      prepare(sql) {
+        return {
+          bind(...args) {
+            return {
+              sql, args,
+              async first() { return { id: "user", email: "admin@example.com", subscribed: 1, is_admin: admin ? 1 : 0 }; },
+              async run() {},
+            };
+          },
+          async all() { return { results: [...values].map(([key, value]) => ({ key, value })) }; },
+        };
+      },
+      async batch(statements) { for (const statement of statements) values.set(statement.args[0], statement.args[1]); },
+    },
+  };
+  const call = (method, body) => worker.fetch(new Request("https://nitm.example/api/admin/settings", {
+    method,
+    headers: { Cookie: "nitm_session=token", Origin: "https://nitm.example", "Content-Type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  }), env);
+  assert.equal((await (await call("GET")).json()).llm_selection_prompt, DEFAULT_SELECTION_PROMPT);
+  assert.equal((await call("PUT", { timezone: "UTC", send_time: "06:00", llm_selection_prompt: "  Only science  " })).status, 200);
+  assert.equal(values.get("llm_selection_prompt"), "Only science");
+  assert.equal((await (await call("GET")).json()).llm_selection_prompt, "Only science");
+  assert.equal((await call("PUT", { llm_selection_prompt: "x".repeat(8001) })).status, 400);
+  assert.equal(values.get("llm_selection_prompt"), "Only science");
+  assert.equal((await call("PUT", { llm_selection_prompt: "  " })).status, 200);
+  assert.equal((await (await call("GET")).json()).llm_selection_prompt, DEFAULT_SELECTION_PROMPT);
+  admin = false;
+  assert.equal((await call("PUT", { llm_selection_prompt: "unauthorized" })).status, 403);
 });

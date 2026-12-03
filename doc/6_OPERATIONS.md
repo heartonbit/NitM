@@ -9,7 +9,7 @@
 - D1 `deliveries`: 사용자별 상태, 오류 코드, 수신자 스냅샷, 메일 본문
 - 관리자 화면: 최근 실행·생성 브리핑·수신자 포함 전송 이력
 
-분류와 부분 요약은 `LLM_MODEL`을 사용하고, 최종 브리핑은 선택적 `LLM_FINAL_MODEL`을 사용한다. 최종 모델이 없거나 비어 있으면 `LLM_MODEL`로 대체한다. 두 모델은 같은 endpoint와 API key를 사용한다. 뉴스 이메일 footer의 **요청 모델**은 실행에 사용한 모델 목록이며, **응답 모델**은 LLM API 응답의 `model` 필드에서 수집한 값이다. 응답에 `model` 필드가 없으면 미기록으로 표시한다. migration 0005 이전 lesson은 응답 모델을 저장하지 않았으므로 이전 캐시를 재사용해 보낸 메일에는 기록 없음으로 나올 수 있다. 저장된 당일 브리핑은 모델 설정을 바꿔도 자동으로 다시 생성되지 않는다.
+한국 관련 분류와 원문 언어 부분 요약은 `LLM_MODEL`을 사용하고, 기사 선별과 최종 한국어 번역·브리핑은 선택적 `LLM_FINAL_MODEL`을 사용한다. 최종 모델이 없거나 비어 있으면 `LLM_MODEL`로 대체한다. 두 모델은 같은 endpoint와 API key를 사용한다. 관리자 설정의 **최종 기사 선별 프롬프트**는 D1에 저장되어 다음 브리핑 생성부터 적용된다. 빈 값으로 저장하면 기본 선별 기준으로 돌아간다. 선별은 크기 제한 배치별로 수행하며 선택된 기사의 출처만 최종 출처 목록에 포함한다. 뉴스 이메일 footer의 **요청 모델**은 실행에 사용한 모델 목록이며, **응답 모델**은 LLM API 응답의 `model` 필드에서 수집한 값이다. 응답에 `model` 필드가 없으면 미기록으로 표시한다. migration 0005 이전 lesson은 응답 모델을 저장하지 않았으므로 이전 캐시를 재사용해 보낸 메일에는 기록 없음으로 나올 수 있다. 저장된 당일 브리핑은 모델이나 선별 기준을 바꿔도 자동으로 다시 생성되지 않는다.
 
 ## 뉴스 요약 기준
 
@@ -25,6 +25,7 @@
 |---|---|---|
 | `no_subscribers` | 수신 사용자가 없음 | 사용자 구독 상태 |
 | `no_news` | 수집 가능한 기사 없음 | 활성 소스 URL/응답/피드 구조 |
+| `no_selected_news` | 기사 선별 결과가 비어 있음 | 관리자 선별 프롬프트 및 모델 응답 확인 |
 | `llm_not_configured` | LLM key, Base URL 또는 model secret 누락 | `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` secret 등록 상태 |
 | `lesson_generation_error` | LLM 오류 또는 비정상 응답 | 공급자 상태·모델 접근·요청 제한 |
 | `llm_output_truncated` | LLM 응답이 `max_tokens` 한도에 도달(`finish_reason: length`) | 모델의 반복 생성·과도한 reasoning 여부, Worker 로그의 `stage`/`usage`, 필요 시 모델 교체 |

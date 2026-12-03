@@ -1,4 +1,5 @@
 import { LLM_TUNING_FIELDS, llmBaseUrlIsValid, llmSecretsConfigured, llmTuningSettings, runDigest, scheduledDigest, sendTestDigest, validateExternalUrl, validateLlmTuningInput } from "./digest.js";
+import { DEFAULT_SELECTION_PROMPT, MAX_SELECTION_PROMPT_LENGTH } from "./selection-prompt.js";
 import { sendEmail } from "./mailer.js";
 
 const SESSION_COOKIE = "nitm_session";
@@ -229,7 +230,11 @@ function configInput(body) {
   } catch {
     throw new HttpError(400, "invalid_llm_tuning");
   }
-  return { timezone, send_time: sendTime, ...tuning };
+  const prompt = body.llm_selection_prompt;
+  if (prompt !== undefined && (typeof prompt !== "string" || prompt.length > MAX_SELECTION_PROMPT_LENGTH)) {
+    throw new HttpError(400, "invalid_selection_prompt");
+  }
+  return { timezone, send_time: sendTime, ...tuning, ...(prompt === undefined ? {} : { llm_selection_prompt: prompt.trim() }) };
 }
 
 async function settings(env) {
@@ -367,6 +372,7 @@ async function api(request, env) {
       timezone: values.timezone || "UTC",
       send_time: values.send_time || "06:00",
       summary_language: "Korean",
+      llm_selection_prompt: values.llm_selection_prompt || DEFAULT_SELECTION_PROMPT,
       llmSecrets: {
         apiKey: Boolean(env.LLM_API_KEY),
         baseUrl: Boolean(env.LLM_BASE_URL),
@@ -397,6 +403,7 @@ async function api(request, env) {
       const code = error instanceof Error ? error.message : "test_email_failed";
       const status = {
         no_news: 422,
+        no_selected_news: 422,
         llm_not_configured: 400,
         lesson_generation_error: 502,
         invalid_llm_url: 400,

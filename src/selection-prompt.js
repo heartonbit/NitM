@@ -1,0 +1,3 @@
+export const DEFAULT_SELECTION_PROMPT = `Select newsworthy stories for an international news briefing. Prioritize significant, timely developments and directly Korea-related news. Exclude promotional material, routine announcements, and stories with little substantive information. Keep distinct important facts and perspectives, including coverage from different sources of the same event.`;
+
+export const MAX_SELECTION_PROMPT_LENGTH = 8000;

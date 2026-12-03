@@ -2,6 +2,8 @@ const app = document.querySelector("#app");
 const state = { user: null, view: "settings", notice: "", authError: "" };
 const API_ERRORS = {
   no_news: "활성 뉴스 미디어에서 기사를 수집하지 못했습니다. RSS 주소와 소스 상태를 확인해 주세요.",
+  no_selected_news: "선별 기준에 맞는 기사가 없습니다. 최종 기사 선별 프롬프트를 확인해 주세요.",
+  invalid_selection_prompt: "최종 기사 선별 프롬프트는 8,000자 이하여야 합니다.",
   llm_not_configured: "관리자 설정에서 OpenAI 호환 API Base URL과 모델을 저장하고, LLM_API_KEY secret을 등록해 주세요.",
   invalid_llm_url: "LLM_BASE_URL secret 형식이 올바르지 않습니다. https://로 시작하는 OpenAI 호환 Base URL을 설정해 주세요.",
   llm_connection_error: "LLM endpoint에 연결하지 못했습니다. LLM_BASE_URL secret의 주소와 provider 상태를 확인해 주세요.",
@@ -175,6 +177,7 @@ async function renderAdmin() {
   tuningHeading.textContent = "LLM 튜닝 (저장 즉시 다음 요청부터 적용, 배포 불필요)";
   llmSecretStatus.after(tuningHeading);
   tuningHeading.insertAdjacentHTML("afterend", llmTuningFields(settings));
+  settingsForm.querySelector(".actions")?.insertAdjacentHTML("beforebegin", `<label class="field wide">최종 기사 선별 프롬프트<textarea name="llm_selection_prompt" rows="8" maxlength="8000">${escapeHtml(settings.llm_selection_prompt)}</textarea></label>`);
 
   document.querySelector("#invite-form").addEventListener("submit", async (event) => {
     event.preventDefault();
